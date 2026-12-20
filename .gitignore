@@ -1,0 +1,13 @@
+# Fichiers générés localement (téléchargements, conversions, caches)
+downloads/
+__pycache__/
+*.py[cod]
+*.log
+
+# Raccourcis locaux et secrets
+*.lnk
+.env
+
+# Système
+Thumbs.db
+.DS_Store

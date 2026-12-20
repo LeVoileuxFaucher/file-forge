@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>File Forge — Conversion &amp; modification de fichiers</title>
+  <link rel="icon" type="image/png" href="assets/file-forge.png">
+  <link rel="apple-touch-icon" href="assets/file-forge.png">
+  <link rel="stylesheet" href="assets/styles.css">
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar">
+      <a class="brand" href="#/">
+        <img class="brand-mark" src="assets/file-forge.png" alt="" width="38" height="38">
+        <span class="brand-text">
+          <strong>File Forge</strong>
+          <small>Boîte à outils fichiers</small>
+        </span>
+      </a>
+      <nav id="nav" class="nav" aria-label="Navigation des outils"></nav>
+      <div class="sidebar-foot">
+        <span class="dot"></span>
+        <span>100 % local — aucun fichier envoyé</span>
+      </div>
+    </aside>
+    <main class="main">
+      <div id="view" class="view" role="main"></div>
+    </main>
+  </div>
+  <div id="toasts" class="toasts" aria-live="polite"></div>
+
+  <script src="vendor/pdf-lib.min.js"></script>
+  <script src="vendor/pdf.min.js"></script>
+  <script src="vendor/fflate.min.js"></script>
+  <script type="module" src="src/app.js"></script>
+</body>
+</html>
