@@ -487,6 +487,12 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); width
 .hint.warn { background: rgba(251, 191, 36, .07); border-color: rgba(251, 191, 36, .22); color: #e8d9a8; }
 .hint .ico { flex: none; margin-top: 1px; color: #b7bfff; }
 
+/* ---------- découpe audio / vidéo : timeline ---------- */
+.cut-timeline.disabled { opacity: .55; }
+.cut-timeline canvas { display: block; }
+.cut-band { transition: left .04s linear, width .04s linear; }
+.cut-band:hover { filter: brightness(1.2); }
+
 .empty {
   display: flex; flex-direction: column; align-items: center; gap: 10px;
   padding: 40px 20px; text-align: center; color: var(--faint);

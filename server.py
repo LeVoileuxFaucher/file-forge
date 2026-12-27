@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Serveur local File Forge + exécution des conversions et téléchargements."""
 
+import errno
 import json
+import math
 import mimetypes
 import os
 import re
@@ -29,6 +31,19 @@ FORMATS = {"yt-mp3", "yt-mp4", "spotify"}
 AUDIO_FORMATS = {"mp3", "wav", "ogg", "flac", "m4a"}
 AUDIO_BITRATES = {"96", "128", "192", "256", "320"}
 VIDEO_FORMATS = {"mp4", "webm", "gif"}
+VIDEO_INPUT_EXTS = {".mp4", ".webm", ".mkv", ".avi", ".mov", ".m4v", ".ts", ".flv", ".wmv", ".mpg", ".mpeg", ".3gp", ".ogv"}
+AUDIO_INPUT_EXTS = {".mp3", ".wav", ".ogg", ".flac", ".m4a", ".aac", ".opus", ".wma"}
+AUDIO_CODECS = {
+    ".mp3": ["-c:a", "libmp3lame", "-b:a", "192k"],
+    ".wav": ["-c:a", "pcm_s16le"],
+    ".ogg": ["-c:a", "libvorbis", "-q:a", "5"],
+    ".flac": ["-c:a", "flac"],
+    ".m4a": ["-c:a", "aac", "-b:a", "192k"],
+    ".aac": ["-c:a", "aac", "-b:a", "192k"],
+    ".opus": ["-c:a", "libopus", "-b:a", "128k"],
+    ".wma": ["-c:a", "wmav2", "-b:a", "192k"],
+}
+MAX_CUT_SEGMENTS = 50
 OFFICE_EXTS = {".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx"}
 MAX_UPLOAD_BYTES = 4 * 1024 * 1024 * 1024
 
@@ -213,19 +228,45 @@ def public_job(job):
 # Téléchargements YouTube / Spotify
 # ---------------------------------------------------------------------------
 
+YOUTUBE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,20}$")
+
+
+def normalize_youtube_url(parsed):
+    """Extrait l'identifiant de la vidéo et ignore les paramètres de playlist."""
+    host = (parsed.hostname or "").lower().rstrip(".")
+    path = parsed.path or ""
+    video_id = None
+    if host == "youtu.be" or host.endswith(".youtu.be"):
+        video_id = path.strip("/").split("/")[0]
+    elif host == "youtube.com" or host.endswith(".youtube.com"):
+        if path.rstrip("/") == "/watch":
+            video_id = (parse_qs(parsed.query).get("v") or [None])[0]
+        else:
+            match = re.match(r"^/(?:shorts|live|embed|v)/([^/?#]+)", path)
+            if match:
+                video_id = match.group(1)
+    if video_id and YOUTUBE_ID_RE.fullmatch(video_id):
+        return f"https://www.youtube.com/watch?v={video_id}"
+    if (host == "youtube.com" or host.endswith(".youtube.com")) and (
+        path.rstrip("/") == "/playlist" or "list" in parse_qs(parsed.query)
+    ):
+        raise ValueError("Lien de playlist non pris en charge : ouvre la vidéo voulue et copie le lien de la vidéo.")
+    raise ValueError("Lien YouTube invalide (youtube.com ou youtu.be attendu).")
+
+
 def build_download_command(fmt, url, job_dir):
     out_template = str(job_dir / "%(title)s.%(ext)s")
     if fmt == "yt-mp3":
         return [
             sys.executable, "-m", "yt_dlp",
-            "--no-color", "--newline",
+            "--no-color", "--newline", "--no-playlist",
             "-x", "--audio-format", "mp3", "--audio-quality", "0",
             "-o", out_template, url,
         ]
     if fmt == "yt-mp4":
         return [
             sys.executable, "-m", "yt_dlp",
-            "--no-color", "--newline",
+            "--no-color", "--newline", "--no-playlist",
             "-f", "bestvideo+bestaudio/best",
             "--merge-output-format", "mp4",
             "-o", out_template, url,
@@ -267,11 +308,14 @@ def validate_download_request(data):
     if parsed.scheme not in ("http", "https"):
         raise ValueError("Le lien doit commencer par http:// ou https://.")
     host = (parsed.hostname or "").lower().rstrip(".")
-    allowed_hosts = YOUTUBE_HOSTS if fmt.startswith("yt-") else SPOTIFY_HOSTS
-    if not any(host == allowed or host.endswith("." + allowed) for allowed in allowed_hosts):
-        if fmt == "spotify":
-            raise ValueError("Lien Spotify invalide (open.spotify.com attendu).")
-        raise ValueError("Lien YouTube invalide (youtube.com ou youtu.be attendu).")
+    if fmt.startswith("yt-"):
+        allowed = any(host == h or host.endswith("." + h) for h in YOUTUBE_HOSTS)
+        if not allowed:
+            raise ValueError("Lien YouTube invalide (youtube.com ou youtu.be attendu).")
+        return normalize_youtube_url(parsed), fmt
+    allowed = any(host == h or host.endswith("." + h) for h in SPOTIFY_HOSTS)
+    if not allowed:
+        raise ValueError("Lien Spotify invalide (open.spotify.com attendu).")
     return url, fmt
 
 
@@ -279,12 +323,53 @@ def validate_download_request(data):
 # Conversions audio / vidéo (FFmpeg)
 # ---------------------------------------------------------------------------
 
-def run_audio_job(job, job_dir, input_path, output_name, fmt, bitrate):
+def parse_timestamp(value, label):
+    """Convertit une position (secondes, min:sec ou h:min:sec) en secondes."""
+    if value is None:
+        return None
+    text = str(value).strip().replace(",", ".")
+    if not text:
+        return None
+    if re.fullmatch(r"\d+(?:\.\d+)?", text):
+        return float(text)
+    match = re.fullmatch(r"(\d+):(\d{1,2}(?:\.\d+)?)", text)
+    if match:
+        minutes = int(match.group(1))
+        seconds = float(match.group(2))
+        if seconds >= 60:
+            raise ValueError(f"{label} invalide (les secondes doivent être inférieures à 60).")
+        return minutes * 60 + seconds
+    match = re.fullmatch(r"(\d+):(\d{1,2}):(\d{1,2}(?:\.\d+)?)", text)
+    if match:
+        hours = int(match.group(1))
+        minutes = int(match.group(2))
+        seconds = float(match.group(3))
+        if minutes >= 60 or seconds >= 60:
+            raise ValueError(f"{label} invalide (minutes et secondes doivent être inférieures à 60).")
+        return hours * 3600 + minutes * 60 + seconds
+    raise ValueError(f"{label} invalide : utilise des secondes (90), min:sec (1:30) ou h:min:sec (01:02:03).")
+
+
+def parse_range_query(query):
+    """Valide les paramètres start/end d'une requête d'extraction audio."""
+    start = parse_timestamp((query.get("start") or [""])[0], "Début")
+    end = parse_timestamp((query.get("end") or [""])[0], "Fin")
+    if end is not None and end <= 0:
+        raise ValueError("La fin doit être supérieure à 0.")
+    if start is not None and end is not None and end <= start:
+        raise ValueError("La fin doit être après le début.")
+    return start, end
+
+
+def run_audio_job(job, job_dir, input_path, output_name, fmt, bitrate, start=None, end=None):
     output_path = job_dir / output_name
-    cmd = [
-        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-        "-i", str(input_path), "-vn",
-    ]
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
+    if start is not None and start > 0:
+        cmd += ["-ss", f"{start:.3f}"]
+    cmd += ["-i", str(input_path), "-vn"]
+    if end is not None:
+        duration = end - (start or 0.0)
+        cmd += ["-t", f"{duration:.3f}"]
     if fmt == "mp3":
         cmd += ["-c:a", "libmp3lame", "-b:a", f"{bitrate}k"]
     elif fmt == "wav":
@@ -301,6 +386,111 @@ def run_audio_job(job, job_dir, input_path, output_name, fmt, bitrate):
     cmd.append(str(output_path))
     update_job(job, progress=35.0, message="Conversion audio en cours…")
     run_process_job(job, job_dir, cmd, success_message="Conversion audio terminée.")
+
+
+def parse_segment_time(value, label):
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"{label} invalide.")
+    if isinstance(value, (int, float)):
+        number = float(value)
+        if not math.isfinite(number) or number < 0:
+            raise ValueError(f"{label} invalide (nombre positif attendu).")
+        return number
+    return parse_timestamp(str(value), label)
+
+
+def parse_segments_query(query):
+    """Valide la liste JSON des sections à découper : [{"start": …, "end": …}, …]."""
+    raw = (query.get("segments") or [""])[0]
+    if not raw:
+        raise ValueError("Aucune section à découper.")
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        raise ValueError("Sections invalides.")
+    if not isinstance(data, list) or not data:
+        raise ValueError("Ajoute au moins une section à découper.")
+    if len(data) > MAX_CUT_SEGMENTS:
+        raise ValueError(f"Maximum {MAX_CUT_SEGMENTS} sections par fichier.")
+    segments = []
+    for index, item in enumerate(data, 1):
+        if not isinstance(item, dict):
+            raise ValueError(f"Section {index} invalide.")
+        start = parse_segment_time(item.get("start"), f"Début de la section {index}")
+        end = parse_segment_time(item.get("end"), f"Fin de la section {index}")
+        if start is None and end is None:
+            raise ValueError(f"Section {index} vide : indique un début ou une fin.")
+        if end is not None and end <= 0:
+            raise ValueError(f"La fin de la section {index} doit être supérieure à 0.")
+        if start is not None and end is not None and end <= start:
+            raise ValueError(f"La fin de la section {index} doit être après le début.")
+        segments.append((start, end))
+    return segments
+
+
+def cut_output_profile(ext):
+    if ext in VIDEO_INPUT_EXTS:
+        return "video", ".mp4"
+    if ext in AUDIO_INPUT_EXTS:
+        return "audio", (ext if ext in AUDIO_CODECS else ".mp3")
+    return None, None
+
+
+def run_cut_job(job, job_dir, input_path, output_names, kind, segments):
+    total = len(segments)
+    audio_args = AUDIO_CODECS.get(input_path.suffix.lower(), AUDIO_CODECS[".mp3"])
+    append_log(job, f"Découpage en {total} extrait(s)…")
+    for index, ((start, end), output_name) in enumerate(zip(segments, output_names), 1):
+        update_job(
+            job,
+            progress=round((index - 1) / total * 100, 1),
+            message=f"Extrait {index}/{total} en cours…",
+        )
+        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
+        if start is not None and start > 0:
+            cmd += ["-ss", f"{start:.3f}"]
+        cmd += ["-i", str(input_path)]
+        if end is not None:
+            cmd += ["-t", f"{end - (start or 0.0):.3f}"]
+        if kind == "video":
+            cmd += [
+                "-c:v", "libx264", "-preset", "medium", "-crf", "23",
+                "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k",
+                "-movflags", "+faststart",
+            ]
+        else:
+            cmd += ["-vn", *audio_args]
+        cmd.append(str(job_dir / output_name))
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(ROOT),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=CREATE_NO_WINDOW,
+            )
+        except FileNotFoundError:
+            fail_job(job, "FFmpeg est introuvable. Installe FFmpeg et ajoute-le au PATH.")
+            return
+        except Exception as exc:
+            fail_job(job, str(exc))
+            return
+        if proc.returncode != 0:
+            lines = [ANSI_RE.sub("", line).strip() for line in (proc.stdout or "").splitlines() if line.strip()]
+            detail = lines[-1] if lines else f"code {proc.returncode}"
+            fail_job(job, f"Échec de l'extrait {index}/{total} : {detail}")
+            return
+        update_job(
+            job,
+            progress=round(index / total * 100, 1),
+            message=f"Extrait {index}/{total} terminé.",
+        )
+    finish_job(job, job_dir, f"{total} extrait(s) créé(s).")
 
 
 def run_video_job(job, job_dir, input_path, output_name, fmt):
@@ -494,6 +684,12 @@ class Handler(SimpleHTTPRequestHandler):
         except Exception:
             pass
 
+    def end_headers(self):
+        # Fichiers de l'application toujours revalidés : pas de vieux modules JS en cache.
+        if not self.path.startswith("/api/"):
+            self.send_header("Cache-Control", "no-cache")
+        super().end_headers()
+
     def send_json(self, payload, status=200):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
@@ -579,6 +775,8 @@ class Handler(SimpleHTTPRequestHandler):
             self.handle_download_start()
         elif path == "/api/media/convert-audio":
             self.handle_audio_convert(query)
+        elif path == "/api/media/cut":
+            self.handle_cut(query)
         elif path == "/api/media/convert-video":
             self.handle_video_convert(query)
         elif path == "/api/docs/office-to-pdf":
@@ -618,6 +816,11 @@ class Handler(SimpleHTTPRequestHandler):
             return
         if bitrate not in AUDIO_BITRATES:
             bitrate = "192"
+        try:
+            start, end = parse_range_query(query)
+        except ValueError as exc:
+            self.send_json({"error": str(exc)}, 400)
+            return
         job_id, job_dir = new_job_dir()
         try:
             input_path, display_name = receive_file(self, job_dir, f"audio.{fmt}")
@@ -626,7 +829,33 @@ class Handler(SimpleHTTPRequestHandler):
             self.send_json({"error": str(exc)}, 400)
             return
         output_name = f"{Path(display_name).stem or 'audio'}.{fmt}"
-        job = start_job(job_id, job_dir, run_audio_job, input_path, output_name, fmt, bitrate)
+        job = start_job(job_id, job_dir, run_audio_job, input_path, output_name, fmt, bitrate, start, end)
+        self.send_json(public_job(job), 202)
+
+    def handle_cut(self, query):
+        if not self.check_origin():
+            return
+        try:
+            segments = parse_segments_query(query)
+        except ValueError as exc:
+            self.send_json({"error": str(exc)}, 400)
+            return
+        job_id, job_dir = new_job_dir()
+        try:
+            input_path, display_name = receive_file(self, job_dir, "media.mp4")
+        except ValueError as exc:
+            shutil.rmtree(job_dir, ignore_errors=True)
+            self.send_json({"error": str(exc)}, 400)
+            return
+        kind, out_ext = cut_output_profile(input_path.suffix.lower())
+        if kind is None:
+            shutil.rmtree(job_dir, ignore_errors=True)
+            self.send_json({"error": "Format non pris en charge (fichier audio ou vidéo attendu)."}, 400)
+            return
+        stem = Path(display_name).stem or "media"
+        width = len(str(len(segments)))
+        output_names = [f"{stem}_extrait_{i:0{width}d}{out_ext}" for i in range(1, len(segments) + 1)]
+        job = start_job(job_id, job_dir, run_cut_job, input_path, output_names, kind, segments)
         self.send_json(public_job(job), 202)
 
     def handle_video_convert(self, query):
@@ -681,8 +910,50 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_json(public_job(job), 202)
 
 
+SERVER_LOCK_HANDLE = None
+
+
+def acquire_server_lock(port):
+    """Garantit une seule instance de File Forge par port (mutex Windows)."""
+    global SERVER_LOCK_HANDLE
+    if os.name != "nt":
+        return
+    import ctypes
+    from ctypes import wintypes
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel32.CreateMutexW.restype = wintypes.HANDLE
+    handle = kernel32.CreateMutexW(None, False, f"Local\\FileForgeServer{port}")
+    if not handle:
+        return
+    if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+        kernel32.CloseHandle(handle)
+        raise OSError(errno.EADDRINUSE, f"File Forge écoute déjà sur le port {port}.")
+    SERVER_LOCK_HANDLE = handle
+
+
+def release_server_lock():
+    global SERVER_LOCK_HANDLE
+    if os.name == "nt" and SERVER_LOCK_HANDLE:
+        import ctypes
+        ctypes.windll.kernel32.CloseHandle(SERVER_LOCK_HANDLE)
+    SERVER_LOCK_HANDLE = None
+
+
 class Server(ThreadingHTTPServer):
+    # SO_REUSEADDR permet un redémarrage immédiat malgré les sockets TIME_WAIT ;
+    # sous Windows il autorise aussi plusieurs écoutes sur le même port, d'où
+    # le mutex nommé ci-dessus pour garantir une instance unique.
     allow_reuse_address = True
+    allow_reuse_port = False
+
+    def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True):
+        acquire_server_lock(server_address[1])
+        try:
+            super().__init__(server_address, RequestHandlerClass, bind_and_activate)
+        except Exception:
+            release_server_lock()
+            raise
 
 
 def main():

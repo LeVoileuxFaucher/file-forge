@@ -1,4 +1,4 @@
-import { CATEGORIES, findTool } from './modules/registry.js';
+import { CATEGORIES, findTool } from './modules/registry.js?v=6';
 import { h, clear, iconEl, toast } from './core/dom.js';
 import { icon } from './core/icons.js';
 

@@ -3,6 +3,9 @@ import {
 } from '../../core/dom.js';
 import { createDropzone, fileRow, miniButton, createProgress, hint } from '../../core/ui.js';
 import { uploadJob, watchJob, triggerDownload } from '../../core/jobs.js';
+import {
+  RANGE_HELP, formatTimestamp, buildRangeParams,
+} from './time-range.js?v=6';
 
 const AUDIO_EXT = /\.(mp3|wav|ogg|flac|m4a|aac|opus|wma|mp4|webm|mkv|avi|mov)$/i;
 
@@ -11,13 +14,14 @@ export default {
   name: 'Convertir l’audio',
   short: 'Audio',
   icon: 'layers',
-  description: 'Convertit un fichier audio ou extrait la piste audio d’une vidéo en MP3, WAV, OGG, FLAC ou M4A.',
+  description: 'Convertit un fichier audio ou extrait la piste audio d’une vidéo en MP3, WAV, OGG, FLAC ou M4A, avec début et fin réglables.',
 
   render(root) {
     let file = null;
     let busy = false;
     let stopWatch = null;
     let destroyed = false;
+    let previewUrl = null;
 
     const drop = createDropzone({
       accept: 'audio/*,video/*,.' + 'mp3,.wav,.ogg,.flac,.m4a,.aac,.opus,.wma,.mp4,.webm,.mkv,.avi,.mov',
@@ -49,6 +53,24 @@ export default {
       h('option', { value: '320', text: '320 kbps' }),
     );
     bitrateSelect.value = '192';
+    const startInput = h('input', {
+      type: 'text',
+      inputmode: 'decimal',
+      placeholder: 'ex. 0:30',
+      spellcheck: false,
+      autocomplete: 'off',
+    });
+    const endInput = h('input', {
+      type: 'text',
+      inputmode: 'decimal',
+      placeholder: 'ex. 1:45',
+      spellcheck: false,
+      autocomplete: 'off',
+    });
+    const rangeInfo = h('div', {
+      style: { color: 'var(--muted)', fontSize: '12.5px' },
+      text: RANGE_HELP,
+    });
     const runLabel = h('span', { text: 'Convertir' });
     const runBtn = h('button', {
       type: 'button', class: 'btn primary',
@@ -57,6 +79,11 @@ export default {
 
     const optionsPanel = h('div', { class: 'panel', hidden: true },
       h('div', { class: 'field-row' },
+        h('div', { class: 'field' }, h('label', { text: 'Début de l’extrait (facultatif)' }), startInput),
+        h('div', { class: 'field' }, h('label', { text: 'Fin de l’extrait (facultatif)' }), endInput),
+      ),
+      h('div', { style: { marginTop: '8px' } }, rangeInfo),
+      h('div', { class: 'field-row', style: { marginTop: '16px' } },
         h('div', { class: 'field' }, h('label', { text: 'Format de sortie' }), formatSelect),
         h('div', { class: 'field' }, h('label', { text: 'Débit (MP3 / M4A)' }), bitrateSelect),
       ),
@@ -82,6 +109,29 @@ export default {
       bitrateSelect.disabled = lossless;
     });
 
+    function releasePreview() {
+      if (previewUrl) {
+        URL.revokeObjectURL(previewUrl);
+        previewUrl = null;
+      }
+    }
+
+    function probeDuration(selected) {
+      releasePreview();
+      rangeInfo.textContent = RANGE_HELP;
+      previewUrl = URL.createObjectURL(selected);
+      const media = document.createElement(/^audio\//.test(selected.type) ? 'audio' : 'video');
+      media.preload = 'metadata';
+      media.onloadedmetadata = () => {
+        if (!destroyed && file === selected && Number.isFinite(media.duration)) {
+          rangeInfo.textContent = `Durée du fichier : ${formatTimestamp(media.duration)} — ${RANGE_HELP}`;
+        }
+        releasePreview();
+      };
+      media.onerror = () => releasePreview();
+      media.src = previewUrl;
+    }
+
     function setFile(selected) {
       if (!selected) return;
       if (!AUDIO_EXT.test(selected.name) && !/^(audio|video)\//.test(selected.type)) {
@@ -89,6 +139,9 @@ export default {
         return;
       }
       file = selected;
+      startInput.value = '';
+      endInput.value = '';
+      probeDuration(selected);
       refresh();
     }
 
@@ -106,6 +159,8 @@ export default {
           thumb: h('span', { class: 'file-thumb', html: iconEl('download', 18).innerHTML }),
           actions: miniButton('trash', 'Retirer', () => {
             file = null;
+            releasePreview();
+            rangeInfo.textContent = RANGE_HELP;
             refresh();
           }, 'danger'),
         }));
@@ -115,6 +170,8 @@ export default {
     function setBusy(value) {
       busy = value;
       runBtn.disabled = value;
+      startInput.disabled = value;
+      endInput.disabled = value;
       formatSelect.disabled = value;
       bitrateSelect.disabled = value || ['wav', 'ogg', 'flac'].includes(formatSelect.value);
       runLabel.textContent = value ? 'Conversion…' : 'Convertir';
@@ -150,8 +207,15 @@ export default {
 
     async function run() {
       if (busy || !file) return;
+      const range = buildRangeParams(startInput.value, endInput.value);
+      if (range.error) {
+        toast(range.error, 'info', 4500);
+        return;
+      }
       const format = formatSelect.value;
       const bitrate = bitrateSelect.value;
+      const params = new URLSearchParams({ format, bitrate });
+      for (const [key, value] of range.params) params.set(key, value);
       setBusy(true);
       resultPanel.hidden = true;
       resultList.replaceChildren();
@@ -160,7 +224,7 @@ export default {
       progress.set(0, 'Envoi du fichier…');
       try {
         const job = await uploadJob(
-          `/api/media/convert-audio?format=${encodeURIComponent(format)}&bitrate=${encodeURIComponent(bitrate)}`,
+          `/api/media/convert-audio?${params.toString()}`,
           file,
         );
         if (destroyed) return;
@@ -192,6 +256,7 @@ export default {
 
     return () => {
       destroyed = true;
+      releasePreview();
       if (stopWatch) stopWatch();
     };
   },

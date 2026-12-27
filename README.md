@@ -44,7 +44,8 @@ Si File Forge tourne déjà, relancer le lanceur ouvre simplement un nouvel ongl
 | Outil | Ce qu'il fait |
 |---|---|
 | **Télécharger YouTube & Spotify** | Télécharge directement un audio YouTube en MP3, une vidéo YouTube en MP4, ou un morceau/playlist Spotify en MP3. Exécuté en local par `server.py` via `yt-dlp`, `spotdl` et FFmpeg. |
-| **Convertir l'audio** | Convertit un fichier audio ou extrait la piste audio d'une vidéo en MP3, WAV, OGG, FLAC ou M4A via FFmpeg. |
+| **Convertir l'audio** | Convertit un fichier audio ou extrait la piste audio d'une vidéo en MP3, WAV, OGG, FLAC ou M4A via FFmpeg, avec début et fin réglables pour ne garder qu'un extrait. |
+| **Découper** | Découpe un fichier audio ou vidéo en plusieurs extraits : lecteur intégré (vidéo ou audio avec waveform), timeline avec curseur de lecture et poignées glissables pour chaque section, bouton « Aperçu » par section et saisie manuelle des temps. Chaque section donne un fichier séparé (MP4 pour la vidéo, même format pour l'audio) via FFmpeg. |
 | **Convertir la vidéo** | Convertit une vidéo en MP4, WebM ou GIF animé via FFmpeg. |
 
 ## Outils Documents disponibles
@@ -93,6 +94,8 @@ file-forge/
       ├─ media/            téléchargement et conversion audio/vidéo
       │  ├─ download.js
       │  ├─ audio.js
+      │  ├─ cut.js
+      │  ├─ time-range.js
       │  └─ video.js
       └─ docs/             bureautique et Markdown/HTML
          ├─ office.js

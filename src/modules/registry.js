@@ -6,7 +6,8 @@ import fromImages from './pdf/from-images.js';
 import convert from './images/convert.js';
 import watermark from './images/watermark.js';
 import download from './media/download.js';
-import audio from './media/audio.js';
+import audio from './media/audio.js?v=6';
+import cut from './media/cut.js?v=6';
 import video from './media/video.js';
 import office from './docs/office.js';
 import markdown from './docs/markdown.js';
@@ -35,7 +36,7 @@ export const CATEGORIES = [
     id: 'media',
     name: 'Audio & vidéo',
     icon: 'layers',
-    tools: [download, audio, video],
+    tools: [download, audio, cut, video],
   },
   {
     id: 'docs',
